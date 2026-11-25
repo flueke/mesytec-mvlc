@@ -1776,7 +1776,7 @@ static const Command RebootCommand{
     .name = "reboot",
     .description = "Reboot the MVLC or a mesytec VME module into the given flash area",
     .help = unindent(
-        R"~(usage: mvlc-cli reboot [--area=<area>] [--timeout=<seconds>] [--no-wait] [<vme-address>]
+        R"~(usage: mvlc-cli reboot [--area=<area>] [--timeout=<seconds>] [--no-wait] [<vme-address>=0xffff0000]
 
     Reboots the MVLC or a mesytec VME module through its VME <-> MVP flash
     interface. <vme-address> defaults to 0xffff0000, the MVLC itself.
