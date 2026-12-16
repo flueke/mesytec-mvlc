@@ -68,7 +68,6 @@ else ()
     )
     install(TARGETS fribdaq-readout)
 
-    # Slow controls client library:
 
     add_library(slowControlsClient SHARED
         CVMEClient.cc
@@ -99,7 +98,7 @@ else ()
     # We'll put it in ${CMAKE_INSTALL_INCLUDEDIR}/fribdaq
 
     set_target_properties(fribdaq-readout PROPERTIES PUBLIC_HEADER parser_callbacks.h)
-    install(TARGETS fribdaq-readout slowControlsClient
+    install(TARGETS fribdaq-readout 
         PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fribdaq"
     )
 
