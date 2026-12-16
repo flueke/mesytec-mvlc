@@ -69,27 +69,6 @@ else ()
     install(TARGETS fribdaq-readout)
 
 
-    add_library(slowControlsClient SHARED
-        CVMEClient.cc
-        TclVMEClient.cc
-    )
-    target_include_directories(slowControlsClient PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${NSCLDAQ_ROOT}/include
-        ${TCL_INCLUDE_PATH}
-    )
-    target_link_libraries(slowControlsClient
-        PRIVATE ${NSCLDAQ_ROOT}/lib/libtclPlus.so
-        PRIVATE ${NSCLDAQ_ROOT}/lib/libException.so
-        PRIVATE ${TCL_LIBRARY}
-    )
-    target_link_options(slowControlsClient PRIVATE
-        -Wl,-rpath=${NSCLDAQ_ROOT}/lib -lm
-    )
-    set_target_properties(slowControlsClient PROPERTIES
-         PUBLIC_HEADER
-        "CVMEClient.h;SlowControlsDriver.h;SlowControlsModuleCommand.h"
-    )
     #
     # install pkgIndex.tcl into the lib dir:
     #
