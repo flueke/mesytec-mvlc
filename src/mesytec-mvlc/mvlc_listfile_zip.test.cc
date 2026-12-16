@@ -3,7 +3,6 @@
 #include <iostream>
 #include <thread>
 #include <mz.h>
-#include <mz_os.h>
 #include <mz_strm.h>
 #include <mz_strm_os.h>
 #include <mz_zip.h>
@@ -40,7 +39,6 @@ TEST(mvlc_listfile_zip, CreateOverwrite)
         ASSERT_NO_THROW(creator.createArchive(archiveName, OverwriteMode::Overwrite));
     }
 
-    //ASSERT_EQ(mz_os_unlink(archiveName.c_str()), MZ_OK);
     std::cerr << "archiveName=" << archiveName << "\n";
     ASSERT_TRUE(util::file_exists(archiveName));
     ASSERT_TRUE(util::delete_file(archiveName));
@@ -207,7 +205,7 @@ TEST(mvlc_listfile_zip, LZ4Data)
             ASSERT_EQ(outData0.size(), totalBytesRead);
             ASSERT_EQ(outData0, readBuffer);
 
-            //cout << __PRETTY_FUNCTION__ << " ReadChunkSize=" << ReadChunkSize
+            //cout << PRETTY_FUNCTION << " ReadChunkSize=" << ReadChunkSize
             //    << ", totalBytesRead=" << totalBytesRead
             //    << ", readCount=" << readCount
             //    << endl;
@@ -552,6 +550,8 @@ TEST(mvlc_listfile_zip, Split_Read)
 
         for (size_t i=0; i < get_filemagic_len(); ++i)
             ASSERT_EQ(buffer[i], get_filemagic_usb()[i]);
+
+        ASSERT_EQ(archiveChanges, 3); // 3 archives, initial opening is counted as a change
     }
 
     //cleanup
@@ -1259,3 +1259,205 @@ TEST(mvlc_listfile_zip, CompressionTests)
 #endif
 }
 #endif
+
+class ZipArchiveUpdaterTest: public testing::Test
+{
+    public:
+        const std::string archiveName = "ziparchiveupdater.test.zip";
+
+        const std::vector<u8> outData0 = {0x12, 0x34, 0x56, 0x78};
+        const std::vector<u8> outData1 = {0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8};
+        const std::vector<u8> outData2 = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a};
+
+        const std::vector<u8> outData1_updated = {0x1f, 0x2e, 0x3d, 0x4c, 0x5b, 0x6a, 0x79, 0x88, 0x99};
+        const std::vector<u8> outData3 = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+
+
+    protected:
+    ZipArchiveUpdaterTest()
+    {
+        ZipCreator writer;
+        writer.createArchive(archiveName);
+
+        // two zip entries, both compressed
+        {
+            auto writeHandle = writer.createZIPEntry("entry0.data", 1);
+            writeHandle->write(outData0.data(), outData0.size());
+            writer.closeCurrentEntry();
+        }
+
+        {
+            auto writeHandle = writer.createZIPEntry("entry1.data", 1);
+            writeHandle->write(outData1.data(), outData1.size());
+            writer.closeCurrentEntry();
+        }
+
+        // one lz4 compressed entry
+        {
+            auto writeHandle = writer.createLZ4Entry("entry2.data");
+            writeHandle->write(outData2.data(), outData2.size());
+            writer.closeCurrentEntry();
+        }
+    }
+
+    ~ZipArchiveUpdaterTest() override
+    {
+        util::delete_file(archiveName);
+    }
+};
+
+TEST_F(ZipArchiveUpdaterTest, Operations)
+{
+    ZipUpdateConfig updateConfig;
+    updateConfig.input_zip_path = archiveName;
+
+    size_t callbackCount_isCancelled = 0;
+    size_t callbackCount_progress = 0;
+
+    auto is_cancelled = [&] () -> bool
+    {
+        ++callbackCount_isCancelled;
+        return false;
+    };
+
+    auto on_progress = [&] (const ProgressEvent &progress) -> void
+    {
+        ++callbackCount_progress;
+        //fmt::print("Progress: step={}, progress={}, bytesWritten={}, totalBytesToWrite={}\n",
+        //    progress.step, progress.progress, progress.bytes_copied.value_or(0), progress.bytes_total.value_or(0));
+    };
+
+    updateConfig.on_progress = on_progress;
+    updateConfig.is_cancelled = is_cancelled;
+
+    {
+        UpdateOperation op;
+        op.filename = "entry1.data";
+        op.description = "Update entry1.data with new data";
+        op.contents = outData1_updated;
+        updateConfig.ops.emplace_back(std::move(op));
+    }
+
+    {
+        DeleteOperation op;
+        op.filename = "entry2.data.lz4";
+        op.description = "Delete entry2.data.lz4 from the archive";
+        updateConfig.ops.emplace_back(std::move(op));
+    }
+
+    {
+        AddOperation op;
+        op.filename = "entry3.data";
+        op.description = "Add new entry3.data to the archive";
+        op.contents = outData3;
+        updateConfig.ops.emplace_back(std::move(op));
+    }
+
+    auto updateResult = update_zip_archive(updateConfig);
+
+    ASSERT_FALSE(updateResult.ec);
+    ASSERT_TRUE(updateResult.error_detail.empty());
+    // copy of entry0 plus three operations
+    ASSERT_EQ(updateResult.ops_descriptions.size(), 4u);
+    ASSERT_GE(callbackCount_isCancelled, 1u);
+    ASSERT_EQ(callbackCount_progress, 5u);
+
+    //fmt::print("Ops descriptions:\n  {}\n", fmt::join(updateResult.ops_descriptions, "\n  "));
+
+    {
+        ZipReader reader;
+        reader.openArchive(updateConfig.input_zip_path);
+
+        auto entryNames = reader.entryNameList();
+        ASSERT_EQ(entryNames.size(), 3u);
+        ASSERT_EQ(entryNames, std::vector<std::string>({"entry0.data", "entry1.data", "entry3.data"}));
+
+        {
+            auto &readHandle = *reader.openEntry("entry0.data");
+            std::vector<u8> readBuffer(outData0.size());
+            size_t bytesRead = readHandle.read(readBuffer.data(), readBuffer.size());
+            ASSERT_EQ(bytesRead, outData0.size());
+            ASSERT_EQ(readBuffer, outData0);
+        }
+
+        {
+            auto &readHandle = *reader.openEntry("entry1.data");
+            std::vector<u8> readBuffer(outData1_updated.size());
+            size_t bytesRead = readHandle.read(readBuffer.data(), readBuffer.size());
+            ASSERT_EQ(bytesRead, outData1_updated.size());
+            ASSERT_EQ(readBuffer, outData1_updated);
+        }
+
+        {
+            auto &readHandle = *reader.openEntry("entry3.data");
+            std::vector<u8> readBuffer(outData3.size());
+            size_t bytesRead = readHandle.read(readBuffer.data(), readBuffer.size());
+            ASSERT_EQ(bytesRead, outData3.size());
+            ASSERT_EQ(readBuffer, outData3);
+        }
+    }
+}
+
+TEST_F(ZipArchiveUpdaterTest, BadConfig)
+{
+    ZipUpdateConfig updateConfig;
+    updateConfig.input_zip_path = "foobar.blob";
+
+    ASSERT_THROW(update_zip_archive(updateConfig), std::runtime_error);
+
+    updateConfig.input_zip_path = archiveName;
+
+    {
+        AddOperation op;
+        op.filename = "entry0.data";
+        op.description = "Attempt to add an entry that already exists";
+        op.contents = outData0;
+        updateConfig.ops = { std::move(op) };
+    }
+
+    auto res = update_zip_archive(updateConfig);
+    ASSERT_TRUE(res.ec);
+    //fmt::print("Error detail: {}\n", res.error_detail);
+
+    {
+        DeleteOperation op;
+        op.filename = "nonexistent.data";
+        op.description = "Attempt to delete a non-existent entry";
+        updateConfig.ops = { std::move(op) };
+    }
+
+    res = update_zip_archive(updateConfig);
+    ASSERT_TRUE(res.ec);
+    //fmt::print("Error detail: {}\n", res.error_detail);
+
+    {
+        UpdateOperation op;
+        op.filename = "nonexistent.data";
+        op.description = "Attempt to update a non-existent entry";
+        op.contents = outData1_updated;
+        updateConfig.ops = { std::move(op) };
+    }
+
+    res = update_zip_archive(updateConfig);
+    ASSERT_TRUE(res.ec);
+    //fmt::print("Error detail: {}\n", res.error_detail);
+
+    updateConfig.ops.clear();
+
+    {
+        DeleteOperation op;
+        op.filename = "entry0.data";
+        updateConfig.ops.emplace_back(std::move(op));
+    }
+
+    {
+        UpdateOperation op;
+        op.filename = "entry0.data";
+        op.contents = outData1_updated;
+        updateConfig.ops.emplace_back(std::move(op));
+    }
+
+    res = update_zip_archive(updateConfig);
+    ASSERT_TRUE(res.ec);
+    //fmt::print("Error detail: {}\n", res.error_detail);
+}

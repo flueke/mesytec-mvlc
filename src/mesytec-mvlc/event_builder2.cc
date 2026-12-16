@@ -1,9 +1,9 @@
 #include "event_builder2.hpp"
 
-#include <deque>
 #include <sstream>
 #include <unordered_set>
 
+#include <mesytec-mvlc/util/protected.h>
 #include <mesytec-mvlc/util/ticketmutex.h>
 #include <spdlog/spdlog.h>
 
@@ -126,7 +126,6 @@ inline bool size_consistency_check(const ModuleStorage &md)
 
 struct PerEventData
 {
-
     // Timestamps of all modules of the incoming event are stored here.
     std::deque<TimestampType> allTimestamps;
     // Module data and extracted timestamps are stored here.
@@ -165,13 +164,24 @@ inline bool record_module_data(const ModuleData *moduleDataList, unsigned module
         if (!mcfg.ignored && !ts.has_value() && mdata.data.size > 0)
         {
             ++counters.stampFailed[mi];
+
             spdlog::trace(
                 "record_module_data: failed timestamp extraction, module{}, data.size={}, "
                 "data={:#010x}",
                 mi, mdata.data.size,
                 fmt::join(mdata.data.data, mdata.data.data + mdata.data.size, ", "));
         }
+        // no idea why i wanted to treat this case explicitly...
+        else if (ts.has_value() && *ts == 0)
+        {
+            spdlog::trace(
+                "record_module_data: extracted timestamp is zero, module{}, data.size={}, "
+                "data={:#010x}",
+                mi, mdata.data.size,
+                fmt::join(mdata.data.data, mdata.data.data + mdata.data.size, ", "));
+        }
 
+        // this can push stamps without a value: the ones where the extraction failed.
         dest[mi].emplace_back(ModuleStorage(mdata, ts));
 
         ++counters.currentEvents[mi];
@@ -192,19 +202,35 @@ std::string dump_counters(const EventCounters &counters)
                    std::begin(counters.discardsAge), std::begin(sumOutputsDiscards),
                    std::plus<size_t>());
 
-    oss << fmt::format("modules:            {}\n", fmt::join(counters.moduleNames, ", "));
-    oss << fmt::format("inputHits:          {}\n", fmt::join(counters.inputHits, ", "));
-    oss << fmt::format("discardsAge:        {}\n", fmt::join(counters.discardsAge, ", "));
-    oss << fmt::format("outputHits:         {}\n", fmt::join(counters.outputHits, ", "));
-    oss << fmt::format("sumOutputsDiscards: {}\n", fmt::join(sumOutputsDiscards, ", "));
-    oss << fmt::format("emptyInputs:        {}\n", fmt::join(counters.emptyInputs, ", "));
-    oss << fmt::format("stampFailed:        {}\n", fmt::join(counters.stampFailed, ", "));
+    oss << fmt::format("module names:                  {}\n", fmt::join(counters.moduleNames, ", "));
+    oss << fmt::format("incoming module data frames:   {}\n", fmt::join(counters.inputHits, ", "));
+    oss << fmt::format("outgoing module data frames:   {}\n", fmt::join(counters.outputHits, ", "));
+    oss << fmt::format("discards due to age:           {}\n", fmt::join(counters.discardsAge, ", "));
+    oss << fmt::format("sum of outputs and discards:   {}\n", fmt::join(sumOutputsDiscards, ", "));
+    oss << fmt::format("emptyInputs:                   {}\n", fmt::join(counters.emptyInputs, ", "));
+    oss << fmt::format("timestamp extraction failures: {}\n", fmt::join(counters.stampFailed, ", "));
 
-    oss << fmt::format("currentEvents:      {}\n", fmt::join(counters.currentEvents, ", "));
-    oss << fmt::format("maxEvents:          {}\n", fmt::join(counters.maxEvents, ", "));
+    oss << fmt::format("\n===== internal stats =====\n\n");
+    oss << fmt::format("currentEvents:                 {}\n", fmt::join(counters.currentEvents, ", "));
+    oss << fmt::format("maxEvents:                     {}\n", fmt::join(counters.maxEvents, ", "));
 
-    oss << fmt::format("currentMem:         {}\n", fmt::join(counters.currentMem, ", "));
-    oss << fmt::format("maxMem:             {}\n", fmt::join(counters.maxMem, ", "));
+    oss << fmt::format("currentMem:                    {}\n", fmt::join(counters.currentMem, ", "));
+    oss << fmt::format("maxMem:                        {}\n", fmt::join(counters.maxMem, ", "));
+    oss << fmt::format("recordingFailed:               {}\n", counters.recordingFailed);
+    oss << fmt::format("discardsNoStamp:               {}\n", counters.discardsNoStamp);
+    oss << fmt::format("allTimestamps.size:            {}\n", counters.allTimestamps.size());
+    oss << fmt::format("allTimestampsMaxSize:          {}\n", counters.allTimestampsMaxSize);
+
+    oss << fmt::format("first 10 stamps: {}\n",
+                       fmt::join(counters.allTimestamps.begin(),
+                                 counters.allTimestamps.begin() +
+                                     std::min<size_t>(10, counters.allTimestamps.size()),
+                                 ", "));
+
+    oss << fmt::format("last 10 stamps:  {}\n",
+                       fmt::join(counters.allTimestamps.end() -
+                                     std::min<size_t>(10, counters.allTimestamps.size()),
+                                 counters.allTimestamps.end(), ", "));
 
     return oss.str();
 }
@@ -290,9 +316,17 @@ struct EventBuilder2::Private
     // Used for the callback interface which requires a flat ModuleData array.
     std::vector<ModuleData> outputModuleData_;
     std::vector<ModuleStorage> outputModuleStorage_;
-
     mvlc::TicketMutex mutex_;
+
+
+    // This is updated during runtime.
     BuilderCounters counters_;
+
+    // Copy of the counters protected by a mutex. This is returned from
+    // getCounters(). This deliberately has its own mutex to avoid deadlocks
+    // when calling getCounters() from within a callback invoked by the event
+    // builder.
+    Protected<BuilderCounters> protectedCounters_;
 
     bool checkConsistency(int eventIndex, const ModuleData *moduleDataList, unsigned moduleCount)
     {
@@ -379,13 +413,49 @@ struct EventBuilder2::Private
         // Record incoming module data and extracted timestamps.
         // If it returns false none of the ModuleStorages haven been modified.
         // Otherwise all of them have a new entry even if no timestamp could be extracted.
-        if (record_module_data(moduleDataList, moduleCount, eventCfg.moduleConfigs,
-                               eventData.moduleDatas, eventCtrs))
-        {
-            // The back of each 'moduleDatas' queue now contains the newest data+timestamp.
 
-            // Fill input side dt histograms
-            for (auto &dtHisto: eventCtrs.dtInputHistos)
+        bool recordOk = record_module_data(moduleDataList, moduleCount, eventCfg.moduleConfigs,
+                               eventData.moduleDatas, eventCtrs);
+        if (recordOk)
+        {
+            // The back of each 'moduleDatas' queue now contains the newest data
+            // plus the optional timestamp.
+
+            // Check if all stamps are invalid. This means none of the modules
+            // yielded a stamp, either due to empty or corrupted data.
+            if (std::all_of(eventData.moduleDatas.begin(), eventData.moduleDatas.end(),
+                            [](const std::deque<ModuleStorage> &mds)
+                            { return mds.back().timestamp == std::nullopt; }))
+            {
+                // No stamps at all -> discard all data from this event. We
+                // wouldn't know when to yield it.
+                for (size_t mi = 0; mi < moduleCount; ++mi)
+                {
+                    ++eventCtrs.currentEvents[mi];
+                    const auto &mdata = eventData.moduleDatas[mi].back();
+                    eventCtrs.currentMem[mi] += mdata.data.size() * sizeof(u32);
+                    eventData.moduleDatas[mi].pop_back(); // discard
+                }
+                ++eventCtrs.discardsNoStamp; // count this once for the whole event
+            }
+        }
+        else
+        {
+            // Some mismatch between config and actual readout data.
+            ++eventCtrs.recordingFailed;
+        }
+
+        // Careful from here on out: it's not guaranteed that each modules event
+        // data queue is non-empty. If all or some of the modules never yielded
+        // a valid stamp their queue might still be empty.
+
+        // Fill input side dt histograms
+        for (auto &dtHisto: eventCtrs.dtInputHistos)
+        {
+            auto &mds0 = eventData.moduleDatas[dtHisto.moduleIndexes.first];
+            auto &mds1 = eventData.moduleDatas[dtHisto.moduleIndexes.second];
+
+            if (!mds0.empty() && !mds1.empty())
             {
                 auto ts0 = eventData.moduleDatas[dtHisto.moduleIndexes.first].back().timestamp;
                 auto ts1 = eventData.moduleDatas[dtHisto.moduleIndexes.second].back().timestamp;
@@ -396,78 +466,94 @@ struct EventBuilder2::Private
                     fill(dtHisto.histo, dt);
                 }
             }
+        }
 
-            // Apply offsets to the timestamps.
-            for (unsigned mi = 0; mi < moduleCount; ++mi)
+        // Apply offsets to the timestamps.
+        for (unsigned mi = 0; mi < moduleCount; ++mi)
+        {
+            if (auto &mds = eventData.moduleDatas[mi]; !mds.empty())
             {
-                auto &ms = eventData.moduleDatas[mi].back();
-                if (ms.timestamp.has_value())
+                if (auto &ms = mds.back(); ms.timestamp.has_value())
                 {
                     *ms.timestamp =
                         add_offset_to_timestamp(*ms.timestamp, eventCfg.moduleConfigs[mi].offset);
                 }
             }
-
-            // The filler stamp is used for modules that do not yield a valid
-            // stamp. Makes flushing easier and keeps non-stamped modules together
-            // with their sister modules on output.
-            std::optional<TimestampType> fillerTs;
-
-            for (unsigned mi = 0; mi < moduleCount; ++mi)
-            {
-                if (auto ts = eventData.moduleDatas[mi].back().timestamp; ts.has_value())
-                {
-                    eventData.allTimestamps.push_back(*ts);
-
-                    if (!fillerTs.has_value())
-                    {
-                        fillerTs = ts;
-                        spdlog::trace(
-                            "recordModuleData: eventIndex={}, moduleIndex={} -> set fillerTs={}",
-                            eventIndex, mi, fillerTs.value());
-                    }
-                }
-            }
-
-            if (fillerTs.has_value())
-            {
-                for (unsigned mi = 0; mi < moduleCount; ++mi)
-                {
-                    if (!eventData.moduleDatas[mi].back().timestamp.has_value())
-                    {
-                        eventData.moduleDatas[mi].back().timestamp = fillerTs;
-                        spdlog::trace("recordModuleData: eventIndex={}, moduleIndex={} -> assign "
-                                      "fillerTs={}, data.size={}",
-                                      eventIndex, mi, fillerTs.value(),
-                                      eventData.moduleDatas[mi].back().data.size());
-                    }
-                    else
-                    {
-                        spdlog::trace("recordModuleData: eventIndex={}, moduleIndex={} -> module "
-                                      "has valid ts, ts={}, data.size={}",
-                                      eventIndex, mi,
-                                      eventData.moduleDatas[mi].back().timestamp.value(),
-                                      eventData.moduleDatas[mi].back().data.size());
-                    }
-                }
-            }
-            else
-            {
-                spdlog::trace("recordModuleData: eventIndex={} -> no fillerTs available",
-                              eventIndex);
-            }
-
-            spdlog::trace("leaving recordModuleData: eventIndex={}, moduleCount={} -> return true",
-                          eventIndex, moduleCount);
-
-            return true;
         }
 
-        spdlog::warn("leaving recordModuleData: eventIndex={}, moduleCount={} -> return false",
-                     eventIndex, moduleCount);
+        // Determine the filler stamp for this incoming event.
+        // The filler stamp is used for modules that do not yield a valid
+        // stamp. Makes flushing easier and keeps non-stamped modules together
+        // with their sibling modules on output.
+        std::optional<TimestampType> fillerTs;
 
-        ++eventCtrs.recordingFailed;
-        return false;
+        for (unsigned mi = 0; mi < moduleCount; ++mi)
+        {
+            if (eventData.moduleDatas[mi].empty())
+                continue;
+
+            if (auto ts = eventData.moduleDatas[mi].back().timestamp; ts.has_value())
+            {
+                // Record the stamps from all modules.
+                eventData.allTimestamps.push_back(*ts);
+
+                // Assign a filler stamp if we don't have one yet.
+                if (!fillerTs.has_value())
+                {
+                    fillerTs = ts;
+                    spdlog::trace("recordModuleData: eventIndex={}, moduleIndex={} -> provides "
+                                "fillerTs={}",
+                                eventIndex, mi, fillerTs.value());
+                }
+            }
+        }
+
+        // Assign the filler stamp to modules that do not have a valid stamp.
+        if (fillerTs.has_value())
+        {
+            for (unsigned mi = 0; mi < moduleCount; ++mi)
+            {
+                if (eventData.moduleDatas[mi].empty())
+                    continue;
+
+                if (!eventData.moduleDatas[mi].back().timestamp.has_value())
+                {
+                    eventData.moduleDatas[mi].back().timestamp = fillerTs;
+                    spdlog::trace("recordModuleData: eventIndex={}, moduleIndex={} -> assign "
+                                "fillerTs={}, data.size={}",
+                                eventIndex, mi, fillerTs.value(),
+                                eventData.moduleDatas[mi].back().data.size());
+                }
+                else
+                {
+                    spdlog::trace("recordModuleData: eventIndex={}, moduleIndex={} -> module "
+                                "has valid ts, ts={}, data.size={}",
+                                eventIndex, mi,
+                                eventData.moduleDatas[mi].back().timestamp.value(),
+                                eventData.moduleDatas[mi].back().data.size());
+                }
+            }
+        }
+        else
+        {
+            // No filler stamp -> none of the modules in this event yielded a valid stamp.
+            // This is going to be fixed
+            spdlog::trace("recordModuleData: eventIndex={} -> no fillerTs available",
+                        eventIndex);
+        }
+
+        spdlog::trace("leaving recordModuleData: eventIndex={}, moduleCount={} -> return true",
+                    eventIndex, moduleCount);
+
+        spdlog::trace("leaving recordModuleData: eventIndex={}, moduleCount={} -> return {}",
+                     eventIndex, moduleCount, recordOk);
+
+        eventCtrs.allTimestamps = eventData.allTimestamps;
+        eventCtrs.allTimestampsMaxSize = std::max(eventCtrs.allTimestampsMaxSize, eventData.allTimestamps.size());
+
+        // Update the publicly accessible counters.
+        *protectedCounters_.access() = counters_;
+        return recordOk;
     }
 
     bool tryFlush(int eventIndex)
@@ -495,9 +581,10 @@ struct EventBuilder2::Private
         const auto refTs = eventData.allTimestamps.front();
         bool haveData = false;
 
-        // check if the latest timestamps of all modules are "in the future",
+        // Check if the latest timestamps of all modules are "in the future",
         // e.g. too new to be in the match window of the current reference
-        // stamp.
+        // stamp. This means we waited long enough for stamps to exceed the
+        // match window and that we can start flushing events.
         for (size_t mi = 0; mi < moduleCount; ++mi)
         {
             auto &mc = eventCfg.moduleConfigs[mi];
@@ -506,7 +593,6 @@ struct EventBuilder2::Private
             if (eventData.moduleDatas.at(mi).empty())
                 continue;
 
-            haveData = true;
             auto modTs = eventData.moduleDatas.at(mi).back().timestamp.value();
             auto matchResult = timestamp_match(refTs, modTs, mc.window);
             if (matchResult.match != WindowMatch::too_new)
@@ -517,6 +603,8 @@ struct EventBuilder2::Private
                               mi, refTs, modTs, mc.window, (int)matchResult.match);
                 return false;
             }
+
+            haveData = true;
         }
 
         if (!haveData)
@@ -570,20 +658,13 @@ struct EventBuilder2::Private
             auto &moduleDatas = eventData.moduleDatas.at(mi);
 
             outputModuleStorage_[mi] = ModuleStorage();
-            // Set attributes from the config and resize data in case we do not
-            // actually get real input data for this module.
-            outputModuleStorage_[mi].prefixSize = moduleConfig.prefixSize;
-            outputModuleStorage_[mi].hasDynamic = moduleConfig.hasDynamic;
-            outputModuleStorage_[mi].data.resize(moduleConfig.prefixSize);
-            std::fill(std::begin(outputModuleStorage_[mi].data),
-                      std::end(outputModuleStorage_[mi].data), 0);
 
             while (!moduleDatas.empty())
             {
                 auto modTs = moduleDatas.front().timestamp.value();
                 auto matchResult = timestamp_match(refTs, modTs, moduleConfig.window);
 
-                assert(matchResult.match != WindowMatch::too_old);
+                assert(matchResult.match != WindowMatch::too_old); // this data should've been popped above
                 s64 dt = refTs - modTs;
 
                 if (matchResult.match == WindowMatch::in_window)
@@ -641,21 +722,53 @@ struct EventBuilder2::Private
         spdlog::trace("tryFlush: eventIndex={}, refTs={}, outputStamps={}", eventIndex, refTs,
                       fmt::join(debugStamps, ", "));
 
-        outputModuleData_.resize(moduleCount);
 
-        for (size_t mi = 0; mi < moduleCount; ++mi)
+        const bool hasOutputData = std::any_of(outputModuleStorage_.begin(), outputModuleStorage_.end(),
+                                       [](const ModuleStorage &ms)
+                                       { return !ms.data.empty(); });
+
+        if (hasOutputData)
         {
-            if (!size_consistency_check(outputModuleStorage_[mi]))
-            {
-                spdlog::error("  tryFlush: mi={}, size_consistency_check failed", mi);
-            }
-            assert(size_consistency_check(outputModuleStorage_[mi]));
-            outputModuleData_[mi] = outputModuleStorage_[mi].to_module_data();
-            assert(mvlc::readout_parser::size_consistency_check(outputModuleData_[mi]));
-        }
+            outputModuleData_.resize(moduleCount);
 
-        callbacks_.eventData(userContext_, cfg_.outputCrateIndex, eventIndex,
-                             outputModuleData_.data(), moduleCount);
+            for (size_t mi = 0; mi < moduleCount; ++mi)
+            {
+                if (!size_consistency_check(outputModuleStorage_[mi]))
+                {
+                    spdlog::error("  tryFlush: mi={}, size_consistency_check failed", mi);
+                }
+                assert(size_consistency_check(outputModuleStorage_[mi]));
+                if (outputModuleStorage_[mi].data.empty())
+                {
+                    // We do not have real data for this module.
+                    // Set attributes from the config and resize data in case we do not
+                    // actually get real input data for this module. This way the output
+                    // arrays always have the expected size and structure.
+                    auto &moduleConfig = eventCfg.moduleConfigs.at(mi);
+                    outputModuleStorage_[mi].prefixSize = moduleConfig.prefixSize;
+                    outputModuleStorage_[mi].hasDynamic = moduleConfig.hasDynamic;
+                    outputModuleStorage_[mi].data.resize(moduleConfig.prefixSize);
+                    // fill with zeros
+                    std::fill(std::begin(outputModuleStorage_[mi].data),
+                            std::end(outputModuleStorage_[mi].data), 0);
+                }
+                else
+                {
+                    // we do have real data for this module. the structure
+                    // should match what the input config says by definition
+                    outputModuleData_[mi] = outputModuleStorage_[mi].to_module_data();
+                }
+                assert(mvlc::readout_parser::size_consistency_check(outputModuleData_[mi]));
+            }
+
+            callbacks_.eventData(userContext_, cfg_.outputCrateIndex, eventIndex,
+                                outputModuleData_.data(), moduleCount);
+        }
+        else
+        {
+            spdlog::trace("tryFlush: eventIndex={} -> no output data in any module after flushing "
+                          "-> not calling callback", eventIndex);
+        }
 
         return true;
     }
@@ -754,12 +867,17 @@ EventBuilder2::EventBuilder2(const EventBuilderConfig &cfg, Callbacks callbacks,
                          ctrs.currentMem, ctrs.maxEvents, ctrs.maxMem, ctrs.moduleNames);
 
         for (size_t mi = 0; mi < ec.moduleConfigs.size(); ++mi)
+        {
             ctrs.moduleNames[mi] = ec.moduleConfigs.at(mi).name;
+            ed.moduleDatas.at(mi) = std::deque<ModuleStorage>{};
+        }
 
-        ctrs.dtInputHistos  = create_dt_histograms(ec.moduleConfigs, cfg.dtHistoBinning);
+        ctrs.dtInputHistos = create_dt_histograms(ec.moduleConfigs, cfg.dtHistoBinning);
         ctrs.dtOutputHistos = create_dt_histograms(ec.moduleConfigs, cfg.dtHistoBinning);
         ctrs.eventName = ec.name;
     }
+
+    *d->protectedCounters_.access() = d->counters_; // initial update of the publicly accessible counters
 }
 
 EventBuilder2::EventBuilder2(const EventBuilderConfig &cfg, void *userContext)
@@ -826,13 +944,21 @@ size_t EventBuilder2::flush(bool force)
         }
     }
 
+    // counters lock is held by the public recordModuleData()
+    d->protectedCounters_.access().ref() = d->counters_;
+
     return flushed;
 }
 
-std::string EventBuilder2::debugDump() const
+std::string EventBuilder2::debugDump(const std::string &info) const
 {
     std::unique_lock<mvlc::TicketMutex> guard(d->mutex_);
     std::string result;
+
+    if (!info.empty())
+    {
+        result += fmt::format("EB2 debug dump: {}\n", info);
+    }
 
     for (size_t ei = 0; ei < d->perEventData_.size(); ++ei)
     {
@@ -843,9 +969,17 @@ std::string EventBuilder2::debugDump() const
         auto stampsBegin = std::begin(ed.allTimestamps);
         auto stampsEnd = stampsBegin;
         std::advance(stampsEnd, stampsToPrint);
+        auto stampsBegin2 = std::end(ed.allTimestamps);
+        std::advance(stampsBegin2, -stampsToPrint);
+
 
         result += fmt::format("  First {} timestamps of {}: {}\n", stampsToPrint,
                               ed.allTimestamps.size(), fmt::join(stampsBegin, stampsEnd, ", "));
+
+        result += fmt::format("  Last {} timestamps of {}: {}\n", stampsToPrint,
+                              ed.allTimestamps.size(), fmt::join(stampsBegin2, std::end(ed.allTimestamps), ", "));
+
+
 
         for (size_t mi = 0; mi < ed.moduleDatas.size(); ++mi)
         {
@@ -883,8 +1017,7 @@ bool EventBuilder2::isEnabledForAnyEvent() const
 
 BuilderCounters EventBuilder2::getCounters() const
 {
-    std::unique_lock<mvlc::TicketMutex> guard(d->mutex_);
-    return d->counters_;
+    return d->protectedCounters_.copy();
 }
 
 std::vector<std::vector<ModuleDeltaHisto>> BuilderCounters::getInputDtHistograms() const

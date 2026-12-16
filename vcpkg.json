@@ -1,7 +1,18 @@
 {
     "dependencies": [
+        "boost-endian",
+        "boost-range",
+        "boost-scope-exit",
         "liblzma",
         "lz4",
-        "zlib"
+        "zlib",
+        {
+            "name": "vcpkg-cmake",
+            "host": true
+        },
+        {
+            "name": "vcpkg-cmake-config",
+            "host": true
+        }
     ]
 }

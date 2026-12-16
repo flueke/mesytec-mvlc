@@ -9,30 +9,29 @@ set(MESYTEC_MVLC_MASTER_PROJECT OFF)
 if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(MESYTEC_MVLC_MASTER_PROJECT ON)
 endif()
+set(MESYTEC_MVLC_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Taken from nng/CMakeLists.txt
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
-    add_definitions(-DMESYTEC_MVLC_PLATFORM_POSIX)
-    add_definitions(-DMESYTEC_MVLC_PLATFORM_LINUX)
+    message(STATUS "mesytec-mvlc: Detected Linux platform")
+    # Platform definitions are set on the target in src/mesytec-mvlc/CMakeLists.txt
     # Windows subsystem for Linux -- smells like Linux, but it has
     # some differences (SO_REUSEADDR for one).
     if (CMAKE_SYSTEM_VERSION MATCHES "Microsoft")
-        add_definitions(-DMESYTEC_MVLC_PLATFORM_WSL)
+        set(MESYTEC_MVLC_PLATFORM_WSL ON)
     endif ()
     set(MESYTEC_MVLC_PLATFORM_LINUX ON)
     set(MESYTEC_MVLC_PLATFORM_POSIX ON)
 elseif (CMAKE_SYSTEM_NAME MATCHES "Windows")
-    add_definitions(-DMESYTEC_MVLC_PLATFORM_WINDOWS)
+    message(STATUS "mesytec-mvlc: Detected Windows platform")
+    # Platform definitions are set on the target in src/mesytec-mvlc/CMakeLists.txt
     set(MESYTEC_MVLC_PLATFORM_WINDOWS ON)
 else ()
     message(AUTHOR_WARNING "WARNING: This platform may not be supported: ${CMAKE_SYSTEM_NAME}")
     # blithely hope for POSIX to work
-    add_definitions(-DMESYTEC_MVLC_PLATFORM_POSIX)
+    # Platform definitions are set on the target in src/mesytec-mvlc/CMakeLists.txt
     set(MESYTEC_MVLC_PLATFORM_POSIX ON)
 endif ()
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -91,13 +90,16 @@ if (MVLC_BUILD_TESTS OR MVLC_BUILD_CONTROLLER_TESTS)
     enable_testing()
 endif ()
 
-add_subdirectory(external)
-
 # Create our binaries in the root of the build directory. It's just more convenient.
 if (MESYTEC_MVLC_MASTER_PROJECT)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()
+
+
+add_subdirectory(external)
+add_subdirectory(extras)
+add_subdirectory(src)
 
 option(MVLC_BUILD_DOCS "Build the documentation (requires sphinx, breathe and doxygen)"
     ${MESYTEC_MVLC_MASTER_PROJECT})
@@ -105,6 +107,3 @@ option(MVLC_BUILD_DOCS "Build the documentation (requires sphinx, breathe and do
 if (MVLC_BUILD_DOCS)
     add_subdirectory(doc)
 endif (MVLC_BUILD_DOCS)
-
-add_subdirectory(extras)
-add_subdirectory(src)

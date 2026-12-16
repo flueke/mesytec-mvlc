@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <cstdint>
 
 #include <asio.hpp>
 
@@ -43,7 +44,7 @@ struct ClientState
 {
     std::vector<u8> destBuffer;
     size_t destBufferUsed = 0;
-    ssize_t lastSeqNum = -1;
+    std::int64_t lastSeqNum = -1;
     size_t totalBytesReceived = 0;
     size_t bytesReceivedInInterval = 0;
     size_t buffersReceivedInInterval = 0;
@@ -59,7 +60,7 @@ int main(int argc, char *argv[])
 {
     std::string tcpHost = "127.0.0.1";
     std::string tcpPort = "42333";
-    std::string socketPath = "/tmp/mvlc_stream_test_server.ipc";
+    std::string socketPath = "/tmp/mvlc_stream_test_server_asio.ipc";
     enum class Method
     {
         TCP,
@@ -172,7 +173,7 @@ int run_client(Sock &socket, ReconnectFun reconnect, ClientState &clientState)
         switch (state)
         {
         case State::Connecting:
-            if (ec = reconnect())
+            if ((ec = reconnect()))
             {
                 spdlog::warn("Failed to connect to server: {}", ec.message());
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -197,14 +198,22 @@ int run_client(Sock &socket, ReconnectFun reconnect, ClientState &clientState)
                     asio::buffer(clientState.destBuffer.data() + clientState.destBufferUsed,
                                  clientState.destBuffer.size() - clientState.destBufferUsed);
 
+                spdlog::trace("Reading up to {} bytes for TestBuffer header",
+                              clientState.destBuffer.size() - clientState.destBufferUsed);
+
                 bytesRead = asio::read(socket, dest, ec);
 
                 if (!ec)
                 {
+                    spdlog::trace("Read {} bytes for TestBuffer header", bytesRead);
                     clientState.destBufferUsed += bytesRead;
                     clientState.totalBytesReceived += bytesRead;
                     clientState.bytesReceivedInInterval += bytesRead;
                     clientState.totalReads += 1;
+                }
+                else
+                {
+                    spdlog::warn("Error while reading from server: {}", ec.message());
                 }
             }
 

@@ -23,6 +23,7 @@
 #include <cassert>
 #include <cstdio>
 #include <iostream>
+#include <random>
 
 #include "mvlc_constants.h"
 #include "mvlc_error.h"
@@ -99,6 +100,9 @@ MVLCDialog_internal::MVLCDialog_internal(MVLCBasicInterface *mvlc)
     , m_logger(get_logger("MVLCDialog"))
 {
     assert(m_mvlc);
+    // Random start value so that stale responses from earlier sessions do not
+    // pass the mirror check.
+    m_referenceWord = std::random_device{}();
 }
 
 std::error_code MVLCDialog_internal::doWrite(const std::vector<u32> &buffer)
@@ -110,7 +114,7 @@ std::error_code MVLCDialog_internal::doWrite(const std::vector<u32> &buffer)
 
     if (!ec && bytesToTransfer != bytesTransferred)
     {
-        LOG_WARN("tried to write %lu bytes, wrote %lu bytes",
+        LOG_WARN("tried to write %zu bytes, wrote %zu bytes",
                  bytesToTransfer, bytesTransferred);
         return make_error_code(MVLCErrorCode::ShortWrite);
     }
@@ -166,7 +170,7 @@ std::error_code MVLCDialog_internal::readWords(u32 *dest, size_t count, size_t &
         m_logger->trace("readWords(): mvlc->read() returned {}, bytesTransferred={}",
             ec.message(), bytesTransferred);
 
-        //std::cout << __PRETTY_FUNCTION__
+        //std::cout << PRETTY_FUNCTION
         //    << " attempt=" << usedAttempts + 1
         //    << ", ec=" << ec.message()
         //    << ", bytesTransferred=" << bytesTransferred
@@ -537,7 +541,7 @@ std::error_code MVLCDialog_internal::uploadStack(
 
         auto request = make_command_buffer(part);
 
-        LOG_DEBUG("part #%lu, size=%lu words", partCount, request.size());
+        LOG_DEBUG("part #%zu, size=%zu words", partCount, request.size());
 
         assert(request.size() >= 2u); // CmdBufferStart and CmdBufferEnd
         assert(request.size() <= MirrorTransactionMaxWords);
@@ -551,7 +555,7 @@ std::error_code MVLCDialog_internal::uploadStack(
 
     assert(firstCommand == endOfBuffer);
 
-    LOG_DEBUG("stack upload done in %lu parts", partCount);
+    LOG_DEBUG("stack upload done in %zu parts", partCount);
 
     return {};
 }

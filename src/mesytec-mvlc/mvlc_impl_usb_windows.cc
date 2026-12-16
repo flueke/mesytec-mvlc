@@ -34,6 +34,7 @@
 #include "mvlc_error.h"
 #include "mvlc_util.h"
 #include "util/logging.h"
+#include "util/pretty_function.h"
 
 #define USB_WIN_USE_ASYNC 0
 // TODO: remove the non-ex code paths
@@ -47,6 +48,10 @@ using namespace mesytec::mvlc;
 static const unsigned WriteTimeout_ms = 2000;
 // XXX: Do not raise the read timeout above 1000ms, otherwise mvme rate monitoring will break!
 static const unsigned ReadTimeout_ms  = 1000;
+// Short command pipe timeout: an IN request queued directly after a short
+// packet is sometimes not serviced (USB2). The next read request gets the
+// data immediately.
+static const unsigned CommandReadTimeout_ms = 100;
 
 }
 
@@ -89,7 +94,7 @@ std::pair<std::error_code, size_t> read_pipe_until_empty(
 };
 
 #ifdef MESYTEC_MVLC_PLATFORM_WINDOWS
-std::error_code abort_pipe(void *ftdiHandle, Pipe pipe, mesytec::mvlc::usb::EndpointDirection dir)
+std::error_code abort_pipe(const usb::Ftd3xxApi *ft, void *ftdiHandle, Pipe pipe, mesytec::mvlc::usb::EndpointDirection dir)
 {
     auto logger = get_logger("mvlc_usb");
 
@@ -98,7 +103,7 @@ std::error_code abort_pipe(void *ftdiHandle, Pipe pipe, mesytec::mvlc::usb::Endp
         static_cast<unsigned>(pipe),
         static_cast<unsigned>(dir));
 
-    auto st = FT_AbortPipe(ftdiHandle, get_endpoint(pipe, dir));
+    auto st = ft->AbortPipe(ftdiHandle, get_endpoint(pipe, dir));
 
     if (auto ec = mesytec::mvlc::usb::make_error_code(st))
     {
@@ -157,7 +162,7 @@ std::error_code Impl::closeHandle()
 
     if (m_handle)
     {
-        st = FT_Close(m_handle);
+        st = m_ft->Close(m_handle);
         m_handle = nullptr;
     }
 
@@ -167,7 +172,7 @@ std::error_code Impl::closeHandle()
 std::error_code Impl::connect()
 {
     auto logger = get_logger("mvlc_usb");
-    logger->trace("begin {}", __PRETTY_FUNCTION__);
+    logger->trace("begin {}", PRETTY_FUNCTION);
 
     if (isConnected())
         return make_error_code(MVLCErrorCode::IsConnected);
@@ -191,7 +196,7 @@ std::error_code Impl::connect()
                     if (!infoList.empty())
                     {
                         m_deviceInfo = infoList[0];
-                        st = FT_Create(reinterpret_cast<void *>(m_deviceInfo.index),
+                        st = m_deviceInfo.ftApi->Create(reinterpret_cast<void *>(m_deviceInfo.ftIndex),
                                        FT_OPEN_BY_INDEX, &m_handle);
                     }
                 }
@@ -206,7 +211,7 @@ std::error_code Impl::connect()
                         if (info.index == static_cast<int>(m_connectMode.index))
                         {
                             m_deviceInfo = info;
-                            st = FT_Create(reinterpret_cast<void *>(m_deviceInfo.index),
+                            st = m_deviceInfo.ftApi->Create(reinterpret_cast<void *>(m_deviceInfo.ftIndex),
                                            FT_OPEN_BY_INDEX, &m_handle);
                             break;
                         }
@@ -220,7 +225,7 @@ std::error_code Impl::connect()
 
                     if ((m_deviceInfo = get_device_info_by_serial(infoList, m_connectMode.serial)))
                     {
-                        st = FT_Create(reinterpret_cast<void *>(m_deviceInfo.index),
+                        st = m_deviceInfo.ftApi->Create(reinterpret_cast<void *>(m_deviceInfo.ftIndex),
                                        FT_OPEN_BY_INDEX, &m_handle);
                     }
                 }
@@ -238,7 +243,11 @@ std::error_code Impl::connect()
     if (ec)
         return ec;
 
-    if (auto ec = check_chip_configuration(m_handle))
+    m_ft = m_deviceInfo.ftApi;
+
+    logger->info("using {} for device {}", m_ft->name, m_deviceInfo.serial);
+
+    if (auto ec = check_chip_configuration(m_ft, m_handle))
     {
         closeHandle();
         return ec;
@@ -253,15 +262,15 @@ std::error_code Impl::connect()
     for (auto pipe: { Pipe::Command, Pipe::Data})
     {
         if (auto ec = set_endpoint_timeout(
-                m_handle, get_endpoint(pipe, EndpointDirection::In),
-                ReadTimeout_ms))
+                m_ft, m_handle, get_endpoint(pipe, EndpointDirection::In),
+                pipe == Pipe::Command ? CommandReadTimeout_ms : ReadTimeout_ms))
         {
             closeHandle();
             return ec;
         }
 
         if (auto ec = set_endpoint_timeout(
-                m_handle, get_endpoint(pipe, EndpointDirection::Out),
+                m_ft, m_handle, get_endpoint(pipe, EndpointDirection::Out),
                 WriteTimeout_ms))
         {
             closeHandle();
@@ -277,7 +286,7 @@ std::error_code Impl::connect()
     {
         for (auto dir: { EndpointDirection::In, EndpointDirection::Out })
         {
-            if (auto ec = abort_pipe(m_handle, pipe, dir))
+            if (auto ec = abort_pipe(m_ft, m_handle, pipe, dir))
             {
                 closeHandle();
                 return ec;
@@ -289,9 +298,13 @@ std::error_code Impl::connect()
 
 #ifdef MESYTEC_MVLC_PLATFORM_WINDOWS
 #if USB_WIN_USE_STREAMPIPE
+    // The stream size is the amount of data the FT60x sends per read
+    // session. With a smaller stream size the chip stops after the first
+    // chunk, so the command pipe reads (see read_size()) are smaller than
+    // the stream size.
     logger->trace("enabling streaming mode for all read pipes, size={}", USBStreamPipeReadSize);
     // FT_SetStreamPipe(handle, allWritePipes, allReadPipes, pipeID, streamSize)
-    st = FT_SetStreamPipe(m_handle, false, true, 0, USBStreamPipeReadSize);
+    st = m_ft->SetStreamPipe(m_handle, false, true, 0, USBStreamPipeReadSize);
 
     if (auto ec = make_error_code(st))
     {
@@ -324,7 +337,7 @@ std::error_code Impl::connect()
     // Linux only: after post_connect_cleanup() is done set the command pipes
     // read timeout to 0 which has the effect of only reading from the FTDI
     // library buffer.
-    if (auto ec = set_endpoint_timeout(m_handle, get_endpoint(Pipe::Command, EndpointDirection::In), 0))
+    if (auto ec = set_endpoint_timeout(m_ft, m_handle, get_endpoint(Pipe::Command, EndpointDirection::In), 0))
     {
         closeHandle();
         return ec;
@@ -333,7 +346,7 @@ std::error_code Impl::connect()
     logger->trace("linux: CommandPipe read timeout set to 0");
 #endif
 
-    logger->trace("end {}", __PRETTY_FUNCTION__);
+    logger->trace("end {}", PRETTY_FUNCTION);
 
     return {};
 }
@@ -383,7 +396,7 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
     {
         logger->trace("write(): sync write (Ex variant), attempt {}/{}", writeAttempt+1, MaxWriteAttempts);
 
-        st = FT_WritePipeEx(
+        st = m_ft->WritePipeEx(
             m_handle, get_endpoint(pipe, EndpointDirection::Out),
             const_cast<u8 *>(buffer), size,
             &transferred,
@@ -391,7 +404,7 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
 
         if (st != FT_OK && st != FT_IO_PENDING)
         {
-            if (auto ec = abort_pipe(m_handle, pipe, EndpointDirection::Out))
+            if (auto ec = abort_pipe(m_ft, m_handle, pipe, EndpointDirection::Out))
                 return ec;
         }
 
@@ -405,7 +418,7 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
 
 #else // !USB_WIN_USE_EX_FUNCTIONS
     logger->trace("sync write");
-    FT_STATUS st = FT_WritePipe(
+    FT_STATUS st = m_ft->WritePipe(
         m_handle, get_endpoint(pipe, EndpointDirection::Out),
         const_cast<u8 *>(buffer), size,
         &transferred,
@@ -422,7 +435,7 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
         //st = FT_InitializeOverlapped(m_handle, &vOverlapped);
 
         //qDebug("%s: vOverlapped.hEvent after call to FT_InitializeOverlapped: %p",
-        //       __PRETTY_FUNCTION__, vOverlapped.hEvent);
+        //       PRETTY_FUNCTION, vOverlapped.hEvent);
 
         //if (auto ec = make_error_code(st))
         //{
@@ -431,14 +444,14 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
         //    return ec;
         //}
 
-        st = FT_WritePipe(
+        st = m_ft->WritePipe(
             m_handle, get_endpoint(pipe, EndpointDirection::Out),
             const_cast<u8 *>(buffer), size,
             &transferred,
             &vOverlapped);
 
         if (st == FT_IO_PENDING)
-            st = FT_GetOverlappedResult(m_handle, &vOverlapped, &transferred, true);
+            st = m_ft->GetOverlappedResult(m_handle, &vOverlapped, &transferred, true);
 
         CloseHandle(vOverlapped.hEvent);
         //FT_ReleaseOverlapped(m_handle, &vOverlapped);
@@ -446,11 +459,14 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
 #endif // USB_WIN_USE_ASYNC
 
     if (st != FT_OK && st != FT_IO_PENDING)
-        abort_pipe(m_handle, pipe, EndpointDirection::Out);
+        abort_pipe(m_ft, m_handle, pipe, EndpointDirection::Out);
 
     bytesTransferred = transferred;
 
     auto ec = make_error_code(st);
+
+    logger->trace("write(): pipe={}, wrote {} of {} bytes, result={}",
+                  static_cast<unsigned>(pipe), bytesTransferred, size, ec.message());
 
     if (ec)
     {
@@ -479,7 +495,7 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
 
     ULONG transferred = 0; // FT API needs a ULONG*
 
-    FT_STATUS st = FT_WritePipeEx(m_handle, get_fifo_id(pipe),
+    FT_STATUS st = m_ft->WritePipeEx(m_handle, get_fifo_id(pipe),
                                   const_cast<u8 *>(buffer), size,
                                   &transferred,
                                   WriteTimeout_ms);
@@ -515,8 +531,8 @@ std::error_code Impl::write(Pipe pipe, const u8 *buffer, size_t size,
  * requested is available.
  * To work around the above issue the windows implementation uses a single read
  * buffer of size USBSingleTransferMaxBytes and only issues read requests of
- * that size. Client requests are satisfied from buffered data until the buffer
- * is empty at which point another full sized read is performed.
+ * read_size(pipe). Client requests are satisfied from buffered data until the
+ * buffer is empty at which point another read is performed.
  */
 std::error_code Impl::read(Pipe pipe, u8 *buffer, size_t size,
                            size_t &bytesTransferred)
@@ -573,29 +589,27 @@ std::error_code Impl::read(Pipe pipe, u8 *buffer, size_t size,
 
     ULONG transferred = 0; // FT API wants a ULONG* parameter
 
-#if !USB_WIN_USE_ASYNC
+    const size_t readSize = read_size(pipe);
+    assert(readSize <= readBuffer.capacity());
 
-#if USB_WIN_USE_STREAMPIPE
-    if (readBuffer.capacity() != USBStreamPipeReadSize)
-        throw std::runtime_error("Read size does not equal stream pipe size");
-#endif
+#if !USB_WIN_USE_ASYNC
 
 #if USB_WIN_USE_EX_FUNCTIONS
     logger->trace("read(): sync read (Ex variant)");
 
-    FT_STATUS st = FT_ReadPipeEx(
+    FT_STATUS st = m_ft->ReadPipeEx(
         m_handle, get_endpoint(pipe, EndpointDirection::In),
         readBuffer.data.data(),
-        readBuffer.capacity(),
+        readSize,
         &transferred,
         nullptr);
 #else // !USB_WIN_USE_EX_FUNCTIONS
     logger->trace("sync read");
 
-    FT_STATUS st = FT_ReadPipe(
+    FT_STATUS st = m_ft->ReadPipe(
         m_handle, get_endpoint(pipe, EndpointDirection::In),
         readBuffer.data.data(),
-        readBuffer.capacity(),
+        readSize,
         &transferred,
         nullptr);
 #endif // USB_WIN_USE_EX_FUNCTIONS
@@ -616,23 +630,25 @@ std::error_code Impl::read(Pipe pipe, u8 *buffer, size_t size,
         //    return ec;
         //}
 
-        st = FT_ReadPipe(
+        st = m_ft->ReadPipe(
             m_handle, get_endpoint(pipe, EndpointDirection::In),
             readBuffer.data.data(),
-            readBuffer.capacity(),
+            readSize,
             &transferred,
             &vOverlapped);
 
         if (st == FT_IO_PENDING)
-            st = FT_GetOverlappedResult(m_handle, &vOverlapped, &transferred, true);
+            st = m_ft->GetOverlappedResult(m_handle, &vOverlapped, &transferred, true);
 
         CloseHandle(vOverlapped.hEvent);
         //FT_ReleaseOverlapped(m_handle, &vOverlapped);
     }
 #endif // USB_WIN_USE_ASYNC
 
-    if (st != FT_OK && st != FT_IO_PENDING)
-        abort_pipe(m_handle, pipe, EndpointDirection::In);
+    // Aborting flushes pending data in the FT60x. Keep it on command pipe
+    // timeouts so that the response can be read with the next request.
+    if (st != FT_OK && st != FT_IO_PENDING && !(pipe == Pipe::Command && st == FT_TIMEOUT))
+        abort_pipe(m_ft, m_handle, pipe, EndpointDirection::In);
 
     auto ec = make_error_code(st);
 
@@ -692,7 +708,7 @@ std::error_code Impl::read(Pipe pipe, u8 *buffer, size_t size,
         // Possible fix for USB2 CommandTimeout issues with older USB chipsets:
         // explicitly specify a read timeout here.
         // -> Makes USB communication very slow.
-        st = FT_ReadPipeEx(
+        st = m_ft->ReadPipeEx(
             m_handle,
             get_fifo_id(pipe),
             buffer, size,
@@ -703,14 +719,14 @@ std::error_code Impl::read(Pipe pipe, u8 *buffer, size_t size,
 //#else
     {
         #ifdef __x86_64__
-        st = FT_ReadPipe(
+        st = m_ft->ReadPipe(
             m_handle,
             get_endpoint(pipe, EndpointDirection::In),
             buffer, size,
             &transferred,
             nullptr);
         #else
-        st = FT_ReadPipe(
+        st = m_ft->ReadPipe(
             m_handle,
             get_endpoint(pipe, EndpointDirection::In),
             buffer, size,
@@ -754,22 +770,21 @@ std::error_code Impl::read_unbuffered(Pipe pipe, u8 *buffer, size_t size,
     std::error_code ec = {};
 
 #ifdef MESYTEC_MVLC_PLATFORM_WINDOWS
+    if (size < read_size(pipe))
+        throw std::runtime_error("Read size is smaller than the pipes read size");
+
+    size = read_size(pipe);
+
 #if !USB_WIN_USE_ASYNC
 
-#if USB_WIN_USE_STREAMPIPE
-    //logger->info("streampipe check");
-    if (size != usb::USBSingleTransferMaxBytes)
-        throw std::runtime_error("Read size does not equal stream pipe size");
-#endif
-
 #if USB_WIN_USE_EX_FUNCTIONS
-    FT_STATUS st = FT_ReadPipeEx(
+    FT_STATUS st = m_ft->ReadPipeEx(
         m_handle, get_endpoint(pipe, EndpointDirection::In),
         buffer, size,
         &transferred,
         nullptr);
 #else // !USB_WIN_USE_EX_FUNCTIONS
-    FT_STATUS st = FT_ReadPipe(
+    FT_STATUS st = m_ft->ReadPipe(
         m_handle, get_endpoint(pipe, EndpointDirection::In),
         buffer, size,
         &transferred,
@@ -792,14 +807,14 @@ std::error_code Impl::read_unbuffered(Pipe pipe, u8 *buffer, size_t size,
         //    return ec;
         //}
 
-        st = FT_ReadPipe(
+        st = m_ft->ReadPipe(
             m_handle, get_endpoint(pipe, EndpointDirection::In),
             buffer, size,
             &transferred,
             &vOverlapped);
 
         if (st == FT_IO_PENDING)
-            st = FT_GetOverlappedResult(m_handle, &vOverlapped, &transferred, true);
+            st = m_ft->GetOverlappedResult(m_handle, &vOverlapped, &transferred, true);
 
         CloseHandle(vOverlapped.hEvent);
         //FT_ReleaseOverlapped(m_handle, &vOverlapped);
@@ -810,18 +825,20 @@ std::error_code Impl::read_unbuffered(Pipe pipe, u8 *buffer, size_t size,
     logger->trace("result from unbuffered read: pipe={}, size={} bytes, ec={}",
               static_cast<unsigned>(pipe), size, make_error_code(st).message().c_str());
 
-    if (st != FT_OK && st != FT_IO_PENDING)
-        abort_pipe(m_handle, pipe, EndpointDirection::In);
+    // Aborting flushes pending data in the FT60x. Keep it on command pipe
+    // timeouts so that the response can be read with the next request.
+    if (st != FT_OK && st != FT_IO_PENDING && !(pipe == Pipe::Command && st == FT_TIMEOUT))
+        abort_pipe(m_ft, m_handle, pipe, EndpointDirection::In);
 
 #else // linux
     #ifdef __x86_64__
-    FT_STATUS st = FT_ReadPipe(
+    FT_STATUS st = m_ft->ReadPipe(
         m_handle, get_endpoint(pipe, EndpointDirection::In),
         buffer, size,
         &transferred,
         nullptr);
     #else
-    FT_STATUS st = FT_ReadPipe(
+    FT_STATUS st = m_ft->ReadPipe(
         m_handle, get_endpoint(pipe, EndpointDirection::In),
         buffer, size,
         &transferred,
@@ -858,9 +875,9 @@ std::string Impl::connectionInfo() const
     return result;
 }
 
-std::error_code set_endpoint_timeout(void *handle, u8 ep, unsigned ms)
+std::error_code set_endpoint_timeout(const Ftd3xxApi *ft, void *handle, u8 ep, unsigned ms)
 {
-    FT_STATUS st = FT_SetPipeTimeout(handle, ep, ms);
+    FT_STATUS st = ft->SetPipeTimeout(handle, ep, ms);
     return mesytec::mvlc::usb::make_error_code(st);
 }
 

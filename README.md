@@ -48,7 +48,7 @@ apt-get update && apt-get install -y --no-install-recommends \
   libzmq3-dev
 
 mkdir build && cd build
-cmake -GNinja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=~/local/mesytec-mvlc .. \
+cmake -GNinja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=~/local/mesytec-mvlc ..
 cmake --build . --target all
 ctest .
 ```
@@ -57,26 +57,33 @@ Dockerfiles can be found [here](tools/dockerfiles).
 
 Pass `-DMVLC_BUILD_DEV_TOOLS=ON -DMVLC_BUILD_TOOLS=ON` to cmake to build additional tools.
 
+#### Running the examples
+
+```sh
+cd ~/local/mesytec-mvlc/share/mesytec-mvlc/cmake-example
+mkdir build && cd build
+CMAKE_PREFIX_PATH=~/local/mesytec-mvlc cmake -GNinja .. && cmake --build . -j
+# Run the vme reads example (use --help for parameter docs):
+./mvlc-vme-reads mvlc-0066 0x10000000 0x6000 32 0x09 2
+```
+
 ### Windows
 
 #### vcpkg
 
-* Install the microsoft developer tools 2022 with c++ support and clang
-* Install vcpkg
-* Open 'x64 Native Tools Command Prompt for VS 2022'
-* cd into a build directory
+* Install the latest microsoft developer tools with c++ support, clang and vcpkg
+* Open 'x64 Native Tools Command Prompt for VS'
 
 ```powershell
-cmake -GNinja "-DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake" -DCMAKE_C_COMPILER="C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang-cl.exe" -DCMAKE_CXX_COMPILER="C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang-cl.exe" <path_to_source>
-cmake --build .
+for /f "delims=" %I in ('where clang-cl.exe') do set "CC=%I"
+for /f "delims=" %I in ('where clang-cl.exe') do set "CXX=%I"
+set CMAKE_GENERATOR=Ninja
+set CMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake
+mkdir build
+cd build
+cmake ..
+cmake --build . -j
 ctest .
-```
-
-#### msys2 ucrt64
-
-```
-cmake -G"MSYS Makefiles" -DCMAKE_BUILD_TYPE=Debug  ..
-cmake --build .
 ```
 
 ## Tools

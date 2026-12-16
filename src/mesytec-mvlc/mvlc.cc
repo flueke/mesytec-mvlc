@@ -42,6 +42,7 @@
 #include "mvlc_eth_interface.h"
 #include "mvlc_usb_interface.h"
 #include "util/logging.h"
+#include "util/pretty_function.h"
 #include "util/storage_sizes.h"
 #include "vme_constants.h"
 
@@ -246,52 +247,64 @@ void cmd_pipe_reader(ReaderContext &context)
             || is_stackerror_notification(header);
     };
 
-    auto contains_complete_frame = [&] (const u32 *begin, const u32 *const end) -> bool
+    enum class FrameState { Complete, Incomplete, BadContinuation };
+
+    struct FrameCheck
     {
-        assert(end - begin >= 0);
+        FrameState state;
+        size_t badHeaderOffset; // Offset of the bad continuation header if state == BadContinuation
+    };
 
-        if (end - begin == 0)
-        {
-            logger->warn("contains_complete_frame: empty data given -> returning false");
-            assert(!"do not call me with empty data!");
-            return false;
-        }
-
+    // Checks if the frame at begin and all its continuation frames are
+    // complete. If a continuation header is not a valid frame header the frame
+    // chain is broken and can never complete.
+    auto check_frame = [&] (const u32 *const begin, const u32 *const end) -> FrameCheck
+    {
+        assert(end - begin > 0);
         assert(is_good_header(*begin));
 
-        auto frameInfo = extract_frame_info(*begin);
-        auto avail = end - begin;
+        const u32 *header = begin;
+        auto frameInfo = extract_frame_info(*header);
+        auto avail = end - header;
 
         if (frameInfo.len + 1 > avail)
-            return false;
+            return { FrameState::Incomplete, 0 };
 
         while (frameInfo.flags & frame_flags::Continue)
         {
-            begin += frameInfo.len + 1;
-            avail = end - begin;
+            header += frameInfo.len + 1;
+            avail = end - header;
 
             if (avail <= 0)
-                return false;
+                return { FrameState::Incomplete, 0 };
 
-            u32 header = *begin;
+            if (!is_good_header(*header))
+                return { FrameState::BadContinuation, static_cast<size_t>(header - begin) };
 
-            if (!is_good_header(header))
-            {
-                logger->warn("cmd_pipe_reader: contains_complete_frame: landed on bad header word: 0x{:08x}, avail={}", header, avail);
-                auto buffer = basic_string_view<u32>(begin, std::distance(begin, end));
-                //log_buffer(logger, spdlog::level::warn, buffer, "cmd_pipe_reader read buffer", LogBuffersMaxWords);
-                logger->trace("cmd_pipe_reader read buffer: {:#010x}", fmt::join(buffer, ", "));
-                assert(!"bad header word");
-                return false; // FIXME: have to empty the internal buffer as we otherwise will remain in this state and continously hit the bad header word
-            }
-
-            frameInfo = extract_frame_info(header);
+            frameInfo = extract_frame_info(*header);
 
             if (frameInfo.len + 1 > avail)
-                return false;
+                return { FrameState::Incomplete, 0 };
         }
 
-        return true;
+        return { FrameState::Complete, 0 };
+    };
+
+    // Size of the frame starting at header including all continuation frames.
+    // Only valid if check_frame() returned FrameState::Complete.
+    auto frame_size_with_continuations = [] (const u32 *header) -> size_t
+    {
+        auto frameInfo = extract_frame_info(*header);
+        size_t size = frameInfo.len + 1;
+
+        while (frameInfo.flags & frame_flags::Continue)
+        {
+            header += frameInfo.len + 1;
+            frameInfo = extract_frame_info(*header);
+            size += frameInfo.len + 1;
+        }
+
+        return size;
     };
 
 #define CMD_PIPE_RECORD_DATA 0
@@ -347,7 +360,22 @@ void cmd_pipe_reader(ReaderContext &context)
             if (buffer.empty())
                 continue;
 
-            if (contains_complete_frame(buffer.begin(), buffer.end()))
+            const auto frameCheck = check_frame(buffer.begin(), buffer.end());
+
+            if (frameCheck.state == FrameState::BadContinuation)
+            {
+                // Drop the broken frame chain. The bad header word is then
+                // skipped by the invalid header handling above.
+                logger->warn("cmd_pipe_reader: bad continuation header 0x{:08x} at offset {}, dropping frame 0x{:08x} ({} words)",
+                             buffer[frameCheck.badHeaderOffset], frameCheck.badHeaderOffset,
+                             buffer[0], frameCheck.badHeaderOffset);
+                logger->trace("cmd_pipe_reader: buffer containing the bad continuation header: {:#010x}",
+                              fmt::join(buffer.viewU32(), ", "));
+                ++counters.brokenFrames;
+                counters.wordsSkipped += frameCheck.badHeaderOffset;
+                buffer.consume(frameCheck.badHeaderOffset);
+            }
+            else if (frameCheck.state == FrameState::Complete)
             {
                 logger->trace("cmd_pipe_reader: received complete frame: {:#010x}", fmt::join(buffer.viewU32(), ", "));
 
@@ -377,7 +405,6 @@ void cmd_pipe_reader(ReaderContext &context)
                     ++counters.superBuffers;
 
                     auto pendingResponse = context.pendingSuper.access();
-                    size_t toConsume = 0;
                     std::error_code ec;
 
                     if (frameLength == 0)
@@ -385,13 +412,10 @@ void cmd_pipe_reader(ReaderContext &context)
                         logger->warn("cmd_pipe_reader: short super frame (0x{:08x}, consuming frame header", buffer[0]);
                         ec = make_error_code(MVLCErrorCode::ShortSuperFrame);
                         ++counters.shortSuperBuffers;
-                        toConsume = 1;
                     }
                     else
                     {
                         using namespace super_commands;
-
-                        toConsume += frameLength + 1;
 
                         u32 refCmd = buffer[1];
 
@@ -409,22 +433,14 @@ void cmd_pipe_reader(ReaderContext &context)
                             {
                                 logger->warn("cmd_pipe_reader: super ref mismatch, wanted=0x{:04x}, got=0x{:04x}",
                                              pendingResponse->reference, superRef);
-                                logger->warn("cmd_pipe_reader: input buffer before super ref mismatch: {#:010x}", fmt::join(buffer.viewU32(), ", "));
+                                logger->warn("cmd_pipe_reader: input buffer before super ref mismatch: {:#010x}", fmt::join(buffer.viewU32(), ", "));
                                 ec = make_error_code(MVLCErrorCode::SuperReferenceMismatch);
                                 ++counters.superRefMismatches;
                             }
                         }
                     }
 
-                    const u32 *header = &buffer[0];
-                    auto frameInfo = extract_frame_info(*header);
-
-                    while (frameInfo.flags & frame_flags::Continue)
-                    {
-                        header += frameInfo.len + 1;
-                        frameInfo = extract_frame_info(*header);
-                        toConsume += frameInfo.len + 1;
-                    }
+                    const size_t toConsume = frame_size_with_continuations(buffer.begin());
 
                     if (ec)
                         fullfill_pending_response(
@@ -447,39 +463,27 @@ void cmd_pipe_reader(ReaderContext &context)
                         logger->error("cmd_pipe_reader: received stack buffer without an active stack transaction! {:#010x}", fmt::join(buffer.viewU32(), ", "));
                     }
 
-                    size_t toConsume = 0;
                     std::error_code ec;
 
                     if (get_frame_length(buffer[0]) == 0)
                     {
                         ec = make_error_code(MVLCErrorCode::StackFormatError);
-                        toConsume = 1;
                     }
                     else
                     {
-                        toConsume += get_frame_length(buffer[0]) + 1;
-
                         u32 stackRef = buffer[1];
 
                         if (stackRef != pendingResponse->reference)
                         {
                             logger->warn("cmd_pipe_reader: stack ref mismatch, wanted=0x{:08x}, got=0x{:08x}",
                                          pendingResponse->reference, stackRef);
-                            logger->warn("cmd_pipe_reader: input buffer before stack ref mismatch: 0x{:08x}", fmt::join(buffer.viewU32(), ", "));
+                            logger->warn("cmd_pipe_reader: input buffer before stack ref mismatch: {:#010x}", fmt::join(buffer.viewU32(), ", "));
                             ec = make_error_code(MVLCErrorCode::StackReferenceMismatch);
                             ++counters.stackRefMismatches;
                         }
                     }
 
-                    const u32 *header = &buffer[0];
-                    auto frameInfo = extract_frame_info(*header);
-
-                    while (frameInfo.flags & frame_flags::Continue)
-                    {
-                        header += frameInfo.len + 1;
-                        frameInfo = extract_frame_info(*header);
-                        toConsume += frameInfo.len + 1;
-                    }
+                    const size_t toConsume = frame_size_with_continuations(buffer.begin());
 
                     if (ec)
                         fullfill_pending_response(
@@ -490,14 +494,16 @@ void cmd_pipe_reader(ReaderContext &context)
 
                     buffer.consume(toConsume);
                 }
-                else if (is_known_frame_header(buffer[0]))
-                {
-                    logger->warn("cmd_pipe_reader: known but unexpected frame header: 0x{:08x}", buffer[0]);
-                }
                 else
                 {
-                    // Should not happen because of the is_good_header() check above.
-                    assert(!"cmd_pipe_reader: unknown frame in buffer");
+                    // Orphaned super/stack continuation, e.g. the start of the
+                    // response was lost. Drop it including its continuations.
+                    assert(is_super_buffer_continuation(buffer[0]) || is_stack_buffer_continuation(buffer[0]));
+                    const size_t toConsume = frame_size_with_continuations(buffer.begin());
+                    logger->warn("cmd_pipe_reader: dropping orphaned continuation frame 0x{:08x} ({} words)",
+                                 buffer[0], toConsume);
+                    ++counters.orphanedContinuations;
+                    buffer.consume(toConsume);
                 }
             }
             else
@@ -869,15 +875,15 @@ std::error_code CmdApi::stackTransaction(
                 ++readerContext_.counters.access()->stackExecRequestsLost;
             }
 
-            // Also read the new parse_error_counter register and output it.
-            u32 parseErrorCounter = 0;
-            if ((ec = readRegister(registers::parse_error_counter, parseErrorCounter)))
+            // Also read the cmd_pipe_full debug register and output it.
+            u32 cmdPipeFull = 0;
+            if ((ec = readRegister(registers::cmd_pipe_full, cmdPipeFull)))
             {
-                logger->warn("stackTransaction: stackRef={:#010x}, attempt={} -> {}, failed reading parse_error_counter register", stackRef, attempt, ec.message());
+                logger->warn("stackTransaction: stackRef={:#010x}, attempt={} -> {}, failed reading cmd_pipe_full register", stackRef, attempt, ec.message());
             }
-            else if (parseErrorCounter > 0 || true)
+            else if (cmdPipeFull != 0x1000)
             {
-                logger->warn("stackTransaction: stackRef={:#010x}, attempt={} -> parse_error_counter register value = {}", stackRef, attempt, parseErrorCounter);
+                logger->warn("stackTransaction: stackRef={:#010x}, attempt={} -> cmd_pipe_full register value = {:#06x}", stackRef, attempt, cmdPipeFull);
             }
         }
     } while (ec && ++attempt < TransactionMaxAttempts);
@@ -969,7 +975,7 @@ std::error_code CmdApi::stackTransactionImpl(
     // stack response
     if (stackFuture.wait_for(ResultWaitTimeout) != std::future_status::ready)
     {
-        get_logger("mvlc_apiv2")->warn("stackTransactionImpl: stack future still not ready -> StackCommandTimeout (ref=0x{:08x})",
+        get_logger("mvlc_apiv2")->warn("stackTransactionImpl: stack future still not ready -> StackCommandTimeout (ref=0x{:08x}, attempt={}/{})",
             readerContext_.pendingStack.access()->reference,
             attempt, TransactionMaxAttempts);
         ec = make_error_code(MVLCErrorCode::StackCommandTimeout);
@@ -989,13 +995,14 @@ std::error_code CmdApi::uploadStack(
     //
     // Limits for the number of stack words that can be uploaded in a single
     // super transaction:
-    // ETH is limited by the non-jumbo UDP max payload size. Using 181 stack
-    // words per part results in 1+181*2=362 super words (reference word +
+    // ETH is limited by the non-jumbo UDP max payload size. Using 180 stack
+    // words per part results in 1+180*2=361 super words (reference word +
     // (write command + payload) for each stack part. If the part is the first
     // and/or last part, StackStart and/or StackEnd also have to be written.
-    // Extreme case without ref word: StackStart + 181 words + StackEnd = 183 words.
-    // With WriteLocal commands: 183 * 2 + 1 ref word: 367 words * 4 bytes = 1468 bytes.
-    static const size_t EthPartMaxSize = 181;
+    // Extreme case without ref word: StackStart + 180 words + StackEnd = 182 words.
+    // With WriteLocal commands: 182 * 2 + 1 ref word + CmdBufferStart/End:
+    // 367 words * 4 bytes = 1468 bytes, max UDP payload is 1472 bytes.
+    static const size_t EthPartMaxSize = 180;
 
     // USB is theoretically unlimited but there are issues with large buffers
     // (FW0036_11 and earlier): the super response from the MVLC is missing
@@ -1028,7 +1035,10 @@ std::error_code CmdApi::uploadStack(
 
     while (partIter != stackEnd)
     {
-        auto partEnd = std::min(partIter + PartMaxSize, stackEnd);
+        // Calculate remaining distance to avoid creating out-of-bounds iterators (MSVC debug builds)
+        auto remainingSize = std::distance(partIter, stackEnd);
+        auto partSize = std::min(static_cast<size_t>(remainingSize), PartMaxSize);
+        auto partEnd = partIter + partSize;
 
         //basic_string_view<u32> partView(&(*partIter), partEnd - partIter);
         //log_buffer(logger, spdlog::level::trace, partView, "stack part to upload");
@@ -1112,13 +1122,14 @@ std::error_code CmdApi::readRegister(u16 address, u32 &value)
     auto logger = get_logger("mvlc");
 
     u16 ref = readerContext_.nextSuperReference++;
-    logger->debug("readRegister(addr=0x{:04x}): superRef=0x{:04x}", address, value, ref);
 
     SuperCommandBuilder scb;
     scb.addReferenceWord(ref);
     scb.addReadLocal(address);
     auto cmdBuffer = make_command_buffer(scb);
     std::vector<u32> responseBuffer;
+
+    logger->trace("readRegister(addr=0x{:04x}): superRef=0x{:04x}: command buffer: {:#010x}", address, ref, fmt::join(cmdBuffer, ", "));
 
     if (auto ec = superTransaction(ref, cmdBuffer, responseBuffer))
         return ec;
@@ -1350,7 +1361,7 @@ std::error_code CmdApi::vmeBlockReadSwapped(
     u32 stackRef = readerContext_.nextStackReference++;
 
     get_logger("mvlc")->debug("vmeBlockReadSwapped(): address=0x{:08X}, amod=0x{:02X}, maxTransfers={}, fifo={}, stackRef=0x{:08X}",
-        address, maxTransfers, amod, fifo, stackRef);
+        address, amod, maxTransfers, fifo, stackRef);
 
     StackCommandBuilder stackBuilder;
     stackBuilder.addWriteMarker(stackRef);
@@ -1384,7 +1395,7 @@ std::error_code CmdApi::vmeBlockReadSwapped(
     u32 stackRef = readerContext_.nextStackReference++;
 
     get_logger("mvlc")->debug("vmeBlockReadSwapped(): address=0x{:08X}, amod=0x{:02X}, maxTransfers={}, fifo={}, stackRef=0x{:08X}",
-        address, maxTransfers, amod, fifo, stackRef);
+        address, amod, maxTransfers, fifo, stackRef);
 
     StackCommandBuilder stackBuilder;
     stackBuilder.addWriteMarker(stackRef);
@@ -1460,6 +1471,7 @@ struct MVLC::Private
         , isConnected_(false)
         , hardwareId_(0)
         , firmwareRevision_(0)
+        , resetPacketAllowanceOnConnect_(true)
     {
 #if 0 // #ifndef NDEBUG // TODO: enable this once the firmware is fixed
         cmdApi_.setAlwaysCheckStackExecStatus(true);
@@ -1515,6 +1527,8 @@ struct MVLC::Private
     std::atomic<bool> isConnected_;
     std::atomic<u32> hardwareId_;
     std::atomic<u32> firmwareRevision_;
+
+    std::atomic<bool> resetPacketAllowanceOnConnect_;
 };
 
 MVLC::MVLC()
@@ -1525,7 +1539,7 @@ MVLC::MVLC()
 MVLC::MVLC(std::unique_ptr<MVLCBasicInterface> &&impl)
     : d(std::make_shared<Private>(std::move(impl)))
 {
-    get_logger("mvlc")->trace(__PRETTY_FUNCTION__);
+    get_logger("mvlc")->trace(PRETTY_FUNCTION);
 }
 
 MVLC::~MVLC()
@@ -1589,6 +1603,18 @@ std::error_code MVLC::connect()
             logger->warn("WARNING: Firmware FW{:04x} is recommended for this module (hardwareId={:04x}), but found FW{:04x}!",
                 firmware_checks::minimum_recommended_firmware(hwId), hwId, fwRev);
             logger->warn("WARNING: Please update the firmware to the recommended version. See https://mesytec.com/ for details.");
+        }
+
+        if (d->resetPacketAllowanceOnConnect_ && fwRev >= 0x0048u)
+        {
+            logger->debug("resetting udp_packet_limit register");
+            if (auto ec = d->cmdApi_.writeRegister(registers::udp_packet_limit, 0))
+            {
+                logger->error("error resetting udp_packet_limit register: {}", ec.message());
+                d->isConnected_ = false;
+                d->stopCmdReader();
+                return ec;
+            }
         }
 
         logger->info("Connected to MVLC ({}, firmware=FW{:04x})", connectionInfo(), firmwareRevision());
@@ -1677,6 +1703,16 @@ bool MVLC::disableTriggersOnConnect() const
 {
     auto guards = d->locks_.lockBoth();
     return d->impl_->disableTriggersOnConnect();
+}
+
+void MVLC::setResetPacketAllowanceOnConnect(bool b)
+{
+    d->resetPacketAllowanceOnConnect_ = b;
+}
+
+bool MVLC::resetPacketAllowanceOnConnect() const
+{
+    return d->resetPacketAllowanceOnConnect_;
 }
 
 void MVLC::setAlwaysCheckStackExecStatus(bool b)

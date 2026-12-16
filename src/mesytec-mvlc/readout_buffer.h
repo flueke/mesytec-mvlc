@@ -2,6 +2,7 @@
 #define __MESYTEC_MVLC_UTIL_READOUT_BUFFER_H__
 
 #include <cassert>
+#include <cstring>
 #include <vector>
 
 #include "mesytec-mvlc/mesytec-mvlc_export.h"
@@ -85,6 +86,18 @@ class MESYTEC_MVLC_EXPORT ReadoutBuffer
             auto end = begin + sizeof(t);
             std::copy(begin, end, data() + used());
             use(sizeof(t));
+        }
+
+        u8 *writePtr() { return data() + used(); }
+
+        // Consume data from the front. Sort of slowish as it currently has to
+        // memmove any leftover data to the front.
+        void consume(size_t bytes)
+        {
+            assert(bytes <= used());
+            m_used -= bytes;
+            if (m_used > 0)
+                std::memmove(data(), data() + bytes, m_used);
         }
 
     private:

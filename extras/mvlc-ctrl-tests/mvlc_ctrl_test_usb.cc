@@ -1,13 +1,23 @@
 #include "gtest/gtest.h"
-#include <ftd3xx.h>
+#include <mesytec-mvlc/ftd3xx_api.h>
 #include <mesytec-mvlc/mesytec-mvlc.h>
 #include <mesytec-mvlc/mvlc_impl_usb.h>
 
 using namespace mesytec::mvlc;
 
-TEST(MvlcUsb, ConnectToFirstDevice)
+// Uses the MVLC given by MVLC_TEST_USB_SERIAL or the first one found.
+std::unique_ptr<usb::Impl> make_test_impl()
 {
-    usb::Impl mvlc;
+    if (auto serial = util::get_env_variable("MVLC_TEST_USB_SERIAL"); serial && !serial->empty())
+        return std::make_unique<usb::Impl>(*serial);
+    return std::make_unique<usb::Impl>();
+}
+
+TEST(MvlcUsb, Connect)
+{
+    spdlog::set_level(spdlog::level::trace);
+    auto impl = make_test_impl();
+    auto &mvlc = *impl;
 
     ASSERT_EQ(mvlc.connectionType(), ConnectionType::USB);
 
@@ -42,7 +52,8 @@ TEST(MvlcUsb, GetFtdiDriverVersions)
 {
     spdlog::set_level(spdlog::level::trace);
     // TODO: move this into a setUp routine
-    usb::Impl mvlc;
+    auto impl = make_test_impl();
+    auto &mvlc = *impl;
     auto ec = mvlc.connect();
     ASSERT_FALSE(ec) << ec.message();
     ASSERT_TRUE(mvlc.isConnected());
@@ -52,7 +63,7 @@ TEST(MvlcUsb, GetFtdiDriverVersions)
 
     DWORD driverVersionValue = {};
 
-    if (auto ftSt = FT_GetDriverVersion(ftHandle, &driverVersionValue))
+    if (auto ftSt = mvlc.getFtApi()->GetDriverVersion(ftHandle, &driverVersionValue))
     {
         spdlog::error("FT_GetDriverVersion() returned {}", ftSt);
         ASSERT_EQ(ftSt, FT_OK);
@@ -64,7 +75,7 @@ TEST(MvlcUsb, GetFtdiDriverVersions)
 
     DWORD libraryVersionValue;
 
-    if (auto ftSt = FT_GetLibraryVersion(&libraryVersionValue))
+    if (auto ftSt = mvlc.getFtApi()->GetLibraryVersion(&libraryVersionValue))
     {
         spdlog::error("FT_GetLibraryVersion() returned {}", ftSt);
         ASSERT_EQ(ftSt, FT_OK);
@@ -79,7 +90,8 @@ TEST(MvlcUsb, ReadRegister)
 {
     spdlog::set_level(spdlog::level::trace);
     // TODO: move this into a setUp routine
-    usb::Impl mvlc;
+    auto impl = make_test_impl();
+    auto &mvlc = *impl;
     auto ec = mvlc.connect();
     ASSERT_FALSE(ec) << ec.message();
     ASSERT_TRUE(mvlc.isConnected());
@@ -109,7 +121,7 @@ TEST(MvlcUsb, ReadRegister)
         // just reads in a loop.
 
 #ifdef __linux__
-        auto ec = usb::set_endpoint_timeout(mvlc.getHandle(), usb::get_endpoint(Pipe::Command, usb::EndpointDirection::In), 1000);
+        auto ec = usb::set_endpoint_timeout(mvlc.getFtApi(), mvlc.getHandle(), usb::get_endpoint(Pipe::Command, usb::EndpointDirection::In), 1000);
         ASSERT_FALSE(ec) << ec.message();
 #endif
 

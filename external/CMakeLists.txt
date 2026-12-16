@@ -8,6 +8,7 @@ option(MZ_COMPAT "Enables compatibility layer" ON)
 option(MZ_ZLIB "Enables ZLIB compression" ON)
 option(MZ_BZIP2 "Enables BZIP2 compression" OFF)
 option(MZ_LZMA "Enables LZMA & XZ compression" ON)
+option(MZ_PPMD "Enables PPMD compression" OFF)
 option(MZ_ZSTD "Enables ZSTD compression" OFF)
 option(MZ_PKCRYPT "Enables PKWARE traditional encryption" OFF)
 option(MZ_WZAES "Enables WinZIP AES encryption" OFF)
@@ -23,19 +24,20 @@ option(MZ_BUILD_FUZZ_TEST "Builds minizip fuzzer executables" OFF)
 option(MZ_CODE_COVERAGE "Builds with code coverage flags" OFF)
 set(SKIP_INSTALL_ALL ON)
 
-add_subdirectory(minizip-ng-3.0.10)
+add_subdirectory(minizip-ng-4.2.1)
 
-target_compile_options(minizip
-    PRIVATE $<${not-msvc}:-Wno-unused-variable -Wno-unused-but-set-variable>
-    PRIVATE $<${not-msvc}:-Wno-unused-parameter -Wno-cast-function-type -Wno-unused-local-typedefs>)
+# Enable the PIC flag to fix relocation errors when linking against minizip
+set_target_properties(minizip PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-target_include_directories(minizip
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/minizip-ng-3.0.10>)
+#target_compile_options(minizip
+#    PRIVATE $<${not-msvc}:-Wno-unused-variable -Wno-unused-but-set-variable>
+#    PRIVATE $<${not-msvc}:-Wno-unused-parameter -Wno-cast-function-type -Wno-unused-local-typedefs>)
 
-# pybind11
-if (MVLC_ENABLE_PYTHON)
-    add_subdirectory(pybind11-2.5.0)
-endif(MVLC_ENABLE_PYTHON)
+find_package(Python 3.12 COMPONENTS Interpreter Development Development.Module GLOBAL)
+
+if (Python_FOUND AND NOT TARGET pybind11::module)
+    add_subdirectory(pybind11-3.0.1)
+endif()
 
 # yaml-cpp
 option(YAML_CPP_BUILD_TESTS "Enable testing" OFF)
@@ -44,7 +46,10 @@ option(YAML_CPP_BUILD_CONTRIB "Enable contrib stuff in library" OFF)
 option(YAML_CPP_INSTALL "Enable generation of install target" OFF)
 option(YAML_BUILD_SHARED_LIBS "Build Shared Libraries" OFF)
 add_subdirectory(yaml-cpp)
-target_compile_options(yaml-cpp PRIVATE -Wno-shadow)
+
+if (MSYS OR NOT WIN32)
+    target_compile_options(yaml-cpp PRIVATE -Wno-shadow)
+endif()
 
 # nlohmann/json
 set(JSON_BuildTests OFF CACHE INTERNAL "")
@@ -69,7 +74,9 @@ if (NOT MESYTEC_MVLC_PLATFORM_WINDOWS OR (NOT DEFINED VCPKG_TARGET_TRIPLET))
 endif()
 
 # Lyra command line parser
-add_subdirectory(Lyra)
+if (NOT TARGET lyra)
+    add_subdirectory(lyra-1.7.0)
+endif()
 
 # spdlog
 if (NOT TARGET spdlog)
@@ -78,6 +85,11 @@ if (NOT TARGET spdlog)
     option(SPDLOG_INSTALL "Generate the install target" ON)
     add_subdirectory(spdlog-1.14.0)
     set_target_properties(spdlog PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if (WIN32)
+        target_compile_definitions(spdlog PRIVATE _SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING)
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(spdlog PUBLIC -Wno-dangling-reference)
+    endif()
 endif()
 
 # argh command line parser
@@ -85,21 +97,10 @@ add_subdirectory(argh)
 install(FILES "${CMAKE_CURRENT_LIST_DIR}/argh/argh.h" DESTINATION include/mesytec-mvlc)
 target_include_directories(argh INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/argh> $<INSTALL_INTERFACE:include/mesytec-mvlc>)
 
-
-# nng - nanomsg-next-gen - https://github.com/nanomsg/nng
-if(FALSE)
-find_package(nng QUIET)
-if(NOT nng AND NOT TARGET nng)
-    set(nng_sources "${CMAKE_CURRENT_SOURCE_DIR}/nng-1.11")
-    message(STATUS "${CMAKE_PROJECT_NAME}: Using nng from ${CMAKE_CURRENT_SOURCE_DIR}/${nng_sources}")
-    option(NNG_SETSTACKSIZE "Use rlimit for thread stack size" ON)
-    set(NNG_TESTS OFF)
-    set(NNG_ENABLE_NNGCAT ON)
-    set(BUILD_SHARED_LIBS ON) # FIXME: relocation errors without this flag but it's a global setting. not good.
-    add_subdirectory(${nng_sources})
-endif()
-endif(FALSE)
-
 # asio (non-boost)
 add_library(asio INTERFACE)
 target_include_directories(asio INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/asio-1.30.2/include)
+
+# minbool
+add_library(minbool INTERFACE)
+target_include_directories(minbool INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/minbool)

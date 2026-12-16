@@ -29,9 +29,7 @@
 
 #include "mesytec-mvlc/mesytec-mvlc_export.h"
 #include "mesytec-mvlc/mvlc_basic_interface.h"
-#ifdef MESYTEC_MVLC_PLATFORM_WINDOWS
 #include "mesytec-mvlc/mvlc_impl_support.h"
-#endif
 #include "mesytec-mvlc/mvlc_impl_usb_common.h"
 
 namespace mesytec::mvlc::usb
@@ -113,8 +111,9 @@ class MESYTEC_MVLC_EXPORT Impl: public MVLCBasicInterface, public MVLC_USB_Inter
             return m_disableTriggersOnConnect;
         }
 
-        // Access to the FTDI driver handle.
+        // Access to the FTDI driver handle and the library it belongs to.
         void *getHandle() { return m_handle; }
+        const Ftd3xxApi *getFtApi() const { return m_ft; }
 
     private:
         struct ConnectMode
@@ -132,20 +131,23 @@ class MESYTEC_MVLC_EXPORT Impl: public MVLCBasicInterface, public MVLC_USB_Inter
         };
 
         void *m_handle = nullptr;
+        const Ftd3xxApi *m_ft = nullptr;
         ConnectMode m_connectMode;
 
         std::error_code closeHandle();
 
-#ifdef MESYTEC_MVLC_PLATFORM_WINDOWS
+        // Size of a single FTDI read request for the pipe.
+        size_t read_size(Pipe pipe) const;
+
         // Note: this used to be a std::array of ReadBuffers but that leads to a
         // stack overflow when Impl is created on the stack.
         std::vector<ReadBuffer<USBStreamPipeReadSize>> m_readBuffers;
-#endif
         DeviceInfo m_deviceInfo;
         bool m_disableTriggersOnConnect = true;
 };
 
-std::error_code set_endpoint_timeout(void *handle, u8 endpoint, unsigned ms);
+std::error_code MESYTEC_MVLC_EXPORT set_endpoint_timeout(
+    const Ftd3xxApi *ft, void *handle, u8 endpoint, unsigned ms);
 
 constexpr u8 get_fifo_id(mesytec::mvlc::Pipe pipe)
 {

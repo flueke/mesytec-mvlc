@@ -61,6 +61,15 @@ struct MESYTEC_MVLC_EXPORT CmdPipeCounters
     size_t superRefMismatches;
     size_t stackRefMismatches;
 
+    // Super/stack continuation frames (0xF2/0xF6) found at the start of the
+    // buffer without a preceding 0xF1/0xF5 frame. These are dropped together
+    // with any continuations following them.
+    size_t orphanedContinuations;
+
+    // Super/stack frames followed by an invalid continuation header. These are
+    // dropped up to the invalid header.
+    size_t brokenFrames;
+
     // New for FW0039: counters for the safe retry mechanism
     size_t superTransactionCount;
     size_t superTransactionRetries;
@@ -71,6 +80,12 @@ struct MESYTEC_MVLC_EXPORT CmdPipeCounters
 
 };
 
+// High-level MVLC representation. Instances of this class can be copied and are
+// thread-safe. Copies will refer to the same underlying device, similar to
+// shared_ptr semantics.
+// Internally two locks are used to protect the cmd and data pipes respectively.
+// Use the function found in mvlc_factory.h to create MVLC instances, e.g.
+// make_mvlc_usb() or the generic make_mvlc(<url>).
 class MESYTEC_MVLC_EXPORT MVLC
 {
     public:
@@ -117,6 +132,12 @@ class MESYTEC_MVLC_EXPORT MVLC
         // as USB can get stuck if it fills up with data.
         void setDisableTriggersOnConnect(bool b);
         bool disableTriggersOnConnect() const;
+
+        // If enabled write 0 to the udp_packet_limit register on connect, disabling
+        // UDP packet allowance left over from a previous session. Enabled by
+        // default. Requires FW0048 or later.
+        void setResetPacketAllowanceOnConnect(bool b);
+        bool resetPacketAllowanceOnConnect() const;
 
         // If enabled verify the contents of the stack_exec_status registers
         // after each stack transaction. Disabled by default, used to test for
