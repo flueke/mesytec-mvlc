@@ -48,6 +48,7 @@
 #include <TCLVariable.h>
 #include <Exception.h>
 #include <tcl.h>
+#include <filesystem>
 
 
 using std::cout;
@@ -564,7 +565,7 @@ int main(int argc, char *argv[])
 
     if (!cliParseResult)
     {
-        cerr << "Error parsing command line arguments: " << cliParseResult.errorMessage() << endl;
+        cerr << "Error parsing command line arguments: " << cliParseResult.message() << endl;
         return 1;
     }
 
@@ -604,10 +605,9 @@ int main(int argc, char *argv[])
         } else {
             mvlcgenerate = mvlcGeneratePath();
             tclFile = opt_crateConfig;
-            opt_crateConfig = dirname(const_cast<char*>(tclFile.c_str()));   // Posix won't change tclFile.
-            opt_crateConfig += "/.";
-            opt_crateConfig += basename(const_cast<char*>(tclFile.c_str())); // Posix won't change tclFile.
-            opt_crateConfig += ".yaml";
+            std::filesystem::path fullpath = tclFile;
+            fullpath.replace_extension(".yaml");
+            opt_crateConfig = fullpath.string();
             yamlTemplate = opt_templateFile;
 
             generateCrateFile(opt_crateConfig, mvlcgenerate, opt_templateFile, tclFile);
