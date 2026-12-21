@@ -73,6 +73,7 @@ struct FRIBDAQRunState {
     mesytec::mvlc::MVLC*        s_interface;  // Pointer to the MVLC interface object.
     mesytec::mvlc::CrateConfig* s_config;     // Current configuration pointer.
     mesytec::mvlc::MVLCReadout* s_readout;    // The reaodut object.
+    bool                        s_barriers;   // Enable barriers.
 
     
 FRIBDAQRunState() : 

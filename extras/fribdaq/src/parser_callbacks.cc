@@ -270,11 +270,15 @@ void system_event_callback(
         case mesytec::mvlc::system_event::subtype::BeginRun:
             itemType = BEGIN_RUN;
             reset_statistics(context);
-            barriertype = 0;
+            if (context->s_barriers) {
+                barriertype = 1;
+            }
             break;
         case mesytec::mvlc::system_event::subtype::EndRun:
             itemType= END_RUN;
-            barriertype = 1;
+            if (context->s_barriers) {
+                barriertype = 2;
+            }
             emit_statistics(context);
             break;
         case mesytec::mvlc::system_event::subtype::Pause:
