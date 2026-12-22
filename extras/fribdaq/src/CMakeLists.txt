@@ -1,5 +1,5 @@
 
-set(NSCLDAQ_ROOT "_"  CACHE STRING "_")
+set(NSCLDAQ_ROOT "_"  CACHE STRING  "FRIB/NSCLDAQ install dir enables fribdaq-readout build")
 
 
 # Only build any of this stuff if NSCLDAQ_ROOT has been defined.
