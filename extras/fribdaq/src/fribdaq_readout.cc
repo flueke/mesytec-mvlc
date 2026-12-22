@@ -599,8 +599,8 @@ int main(int argc, char *argv[])
         set_global_log_level(spdlog::level::trace);
 
     // Set the flag for barriers:
-
-    ExtraRunState.s_barriers = ~opt_nobarriers;
+   
+    ExtraRunState.s_barriers = !opt_nobarriers;
 
     // if we're converting we need to have $DAQBIN/mvlcgenerate
     if (opt_regenerate) {
