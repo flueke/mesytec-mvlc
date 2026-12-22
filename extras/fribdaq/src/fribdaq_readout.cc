@@ -509,6 +509,7 @@ int main(int argc, char *argv[])
     std::string opt_initscript;   // Tcl init script.
     int opt_controlServerPort = -1;
     std::string opt_controlInitScript ="";
+    bool opt_nobarriers;
 
     // Isue #10 flags to support regeneration of
     // the yaml from a tcl using mvlcgenerate
@@ -555,7 +556,7 @@ int main(int argc, char *argv[])
         | lyra::opt(opt_logTrace)["--trace"]("enable trace logging")
         | lyra::opt(opt_regenerate)["--convert-tcl"]("Crate crate yaml from FRIB/NSCLDAQ .tcl file")
         | lyra::opt(opt_templateFile, "YamlTemplate")["--template"]("With --convert-tcl specify alternate template file")
-
+        | lyra::opt(opt_nobarriers)["--no-barriers"]("Disable barriers in state change ringitems")
         // positional args
         | lyra::arg(opt_crateConfig, "crateConfig")
             ("crate config yaml/tcl file").required()        
@@ -596,6 +597,10 @@ int main(int argc, char *argv[])
 
     if (opt_logTrace)
         set_global_log_level(spdlog::level::trace);
+
+    // Set the flag for barriers:
+   
+    ExtraRunState.s_barriers = !opt_nobarriers;
 
     // if we're converting we need to have $DAQBIN/mvlcgenerate
     if (opt_regenerate) {
